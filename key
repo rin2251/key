@@ -1,0 +1,176 @@
+-- CombinedKeySystem_Gkey.lua
+-- วางไฟล์นี้เป็น Script เดียวใน ServerScriptService
+-- CONFIG: แก้ค่า VALID_KEYS, DEFAULT_EXPIRY_SECONDS, DEFAULT_INJECTED_KEY, REMOTE_SCRIPT_URL ตามต้องการ
+
+-- ====== CONFIG ======
+local VALID_KEYS = {
+    ["ABC123"] = true,
+    ["XYZ789"] = true,
+    ["Xeren3_86Af"] = true,
+}
+local DEFAULT_EXPIRY_SECONDS = 86400 -- 24 ชั่วโมง
+local DEFAULT_INJECTED_KEY = "Xeren3_86Af" -- <-- ค่าที่จะฝังลงใน G.key ของ LocalScript (ผู้ใช้สามารถแก้ที่นี่หรือผ่าน GUI ในอนาคต)
+local REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/rin2251/Xeren/refs/heads/main/script"
+
+-- ====== SETUP ======
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+-- สร้าง RemoteEvent ถ้ายังไม่มี
+local keyEvent = ReplicatedStorage:FindFirstChild("KeyCheckEvent")
+if not keyEvent then
+    keyEvent = Instance.new("RemoteEvent")
+    keyEvent.Name = "KeyCheckEvent"
+    keyEvent.Parent = ReplicatedStorage
+end
+
+-- เก็บสถานะคีย์บน server: key -> {UserId = number, expires = unix_time}
+local usedKeys = {}
+
+-- ====== SERVER LOGIC ======
+keyEvent.OnServerEvent:Connect(function(player, key)
+    if typeof(key) ~= "string" then
+        keyEvent:FireClient(player, false, "รูปแบบคีย์ไม่ถูกต้อง")
+        return
+    end
+
+    local now = os.time()
+    if not VALID_KEYS[key] then
+        keyEvent:FireClient(player, false, "คีย์ไม่ถูกต้อง")
+        return
+    end
+
+    local entry = usedKeys[key]
+    if entry then
+        if entry.expires and entry.expires > now then
+            if entry.UserId == player.UserId then
+                -- ผู้ถือเดิม ต่ออายุให้
+                entry.expires = now + DEFAULT_EXPIRY_SECONDS
+                keyEvent:FireClient(player, true, "คุณเป็นผู้ถือคีย์อยู่แล้ว — ต่ออายุเรียบร้อย")
+                return
+            else
+                -- มีคนอื่นถืออยู่ -> แจ้งผู้ถือเดิมแล้วเตะ
+                local oldPlayer = Players:GetPlayerByUserId(entry.UserId)
+                if oldPlayer then
+                    pcall(function()
+                        keyEvent:FireClient(oldPlayer, false, "คีย์ของคุณถูกใช้จากที่อื่น — กำลังเตะออก")
+                    end)
+                    wait(2)
+                    pcall(function()
+                        oldPlayer:Kick("คีย์ของคุณถูกยึดโดยผู้เล่นอื่น")
+                    end)
+                end
+                -- มอบคีย์ให้คนใหม่
+                usedKeys[key] = {UserId = player.UserId, expires = now + DEFAULT_EXPIRY_SECONDS}
+                keyEvent:FireClient(player, true, "ยืนยันคีย์สำเร็จ — คุณเป็นผู้ใช้คีย์คนเดียว")
+                return
+            end
+        else
+            -- หมดอายุแล้ว -> มอบให้คนใหม่
+            usedKeys[key] = {UserId = player.UserId, expires = now + DEFAULT_EXPIRY_SECONDS}
+            keyEvent:FireClient(player, true, "คีย์หมดอายุแล้ว — มอบคีย์ให้คุณเรียบร้อย")
+            return
+        end
+    else
+        -- ยังไม่มีคนใช้ -> มอบให้
+        usedKeys[key] = {UserId = player.UserId, expires = now + DEFAULT_EXPIRY_SECONDS}
+        keyEvent:FireClient(player, true, "ยืนยันคีย์เรียบร้อย — คุณเป็นผู้ใช้คีย์คนเดียว")
+        return
+    end
+end)
+
+-- ล้าง usedKeys ที่หมดอายุเป็นระยะ
+spawn(function()
+    while true do
+        wait(300)
+        local now = os.time()
+        for k, v in pairs(usedKeys) do
+            if v.expires and v.expires <= now then
+                usedKeys[k] = nil
+            end
+        end
+    end
+end)
+
+-- ====== CLIENT INJECTION (สร้าง LocalScript ให้ผู้เล่น) ======
+local function makeLocalScriptSource(injectedKey, remoteScriptUrl)
+    -- จะฝังค่าเป็น G.key = "<injectedKey>"
+    return ([[
+-- Injected LocalScript (สร้างโดย Server)
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+local player = Players.LocalPlayer
+local keyEvent = ReplicatedStorage:WaitForChild("KeyCheckEvent")
+
+-- ใช้ G.key แทน local Key
+G = G or {}
+G.key = %q
+
+-- สคริปต์ที่จะเรียกเมื่อคีย์ผ่าน
+local REMOTE_SCRIPT_URL = %q
+
+-- ส่งคีย์ (จาก G.key) ไป server ตรวจ
+if type(G.key) ~= "string" or G.key == "" then
+    warn("[KeyClient] G.key ยังว่าง — ใส่คีย์ที่ G.key ก่อนหรือเซิร์ฟเวอร์ต้องฝังค่า DEFAULT_INJECTED_KEY")
+else
+    keyEvent:FireServer(G.key)
+end
+
+-- รับผลลัพธ์จาก server
+keyEvent.OnClientEvent:Connect(function(success, message)
+    if success then
+        print("[Key] สำเร็จ: " .. tostring(message))
+        -- ดึงและรันสคริปต์จาก URL (pcall กันข้อผิดพลาด)
+        local ok, err = pcall(function()
+            local content = game:HttpGet(REMOTE_SCRIPT_URL, true)
+            if type(content) ~= "string" then
+                error("ไม่สามารถดึงสคริปต์จาก URL ได้")
+            end
+            local func, compileErr = loadstring(content)
+            if not func then
+                error("loadstring ล้มเหลว: " .. tostring(compileErr))
+            end
+            func()
+        end)
+        if not ok then
+            warn("[Key] เกิดข้อผิดพลาดขณะรันสคริปต์: " .. tostring(err))
+        end
+    else
+        warn("[Key] ล้มเหลว: " .. tostring(message))
+    end
+end)
+]]):format(injectedKey, remoteScriptUrl)
+end
+
+local function injectLocalScriptToPlayer(player)
+    -- รอ PlayerGui พร้อม
+    local playerGui = player:FindFirstChild("PlayerGui") or player:WaitForChild("PlayerGui", 5)
+    -- สร้าง LocalScript และกำหนด Source
+    local src = makeLocalScriptSource(DEFAULT_INJECTED_KEY, REMOTE_SCRIPT_URL)
+    local ls = Instance.new("LocalScript")
+    ls.Name = "InjectedKeyClient"
+    ls.Source = src
+    ls.Parent = playerGui
+end
+
+-- ฝังให้ผู้เล่นใหม่
+Players.PlayerAdded:Connect(function(player)
+    -- รอให้ player โหลด PlayerGui (เพื่อให้ LocalScript ทำงาน)
+    pcall(function()
+        injectLocalScriptToPlayer(player)
+    end)
+end)
+
+-- ฝังให้ผู้เล่นที่อยู่ในเซิร์ฟก่อนสคริปต์ถูกเพิ่ม (ทดสอบ)
+for _, pl in ipairs(Players:GetPlayers()) do
+    if pl.Character then
+        pcall(function() injectLocalScriptToPlayer(pl) end)
+    end
+end
+
+-- ====== หมายเหตุ ======
+-- 1) หากต้องการให้ผู้เล่นกรอกคีย์เองผ่าน GUI แทนการแก้ DEFAULT_INJECTED_KEY หรือ G.key โดยตรง,
+--    ผมสามารถเพิ่ม GUI ให้และเปลี่ยน LocalScript ให้เปิด prompt/TextBox ได้
+-- 2) DEFAULT_INJECTED_KEY = "" หมายถึง server จะฝังค่าเริ่มต้นเป็นค่าว่าง — ผู้ใช้/คุณต้องแก้ G.key ใน LocalScript หลังจากฝัง,
+--    หรือผมสามารถตั้งให้ LocalScript เปิด GUI ให้กรอกโดยอัตโนมัติเมื่อ G.key == ""
+-- 3) REMOTE_SCRIPT_URL ถูกเรียกและรันใน client (LocalScript) หากต้องการให้รันบน server ให้บอก ผมจะแก้ให้ (แต่ระวังความเสี่ยง)
